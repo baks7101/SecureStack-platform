@@ -1,0 +1,180 @@
+name: Build, Scan and Push Image (Reusable)
+
+# One image per call. Pull requests: build, scan, SBOM (nothing published).
+# Push to main: the same, then push the EXACT image that was scanned to ECR
+# using a role trusted only for main, and output its digest.
+#
+# Why one job, not build/scan/push jobs: a scanned image must be the image
+# that gets pushed. Rebuilding in a later job gives a different digest, so
+# the pushed image would never have been scanned. Passing a multi-GB image
+# between jobs as an artifact is slow and wasteful.
+#
+# Every action is pinned to a full commit SHA (tags can be moved).
+
+on:
+  workflow_call:
+    inputs:
+      image-name:
+        description: 'ECR repository name, e.g. securestack-llm-guard'
+        required: true
+        type: string
+      context:
+        description: 'Docker build context directory'
+        required: false
+        default: '.'
+        type: string
+      dockerfile:
+        description: 'Dockerfile path (default: <context>/Dockerfile)'
+        required: false
+        default: ''
+        type: string
+      build-contexts:
+        description: 'Extra named build contexts, one per line: name=path'
+        required: false
+        default: ''
+        type: string
+      trivyignore:
+        description: 'Path to a reviewed .trivyignore (each entry needs a reason and expiry)'
+        required: false
+        default: '.trivyignore'
+        type: string
+      push-role-arn:
+        description: 'IAM role for ECR push. Its trust policy must allow main only.'
+        required: true
+        type: string
+      aws-region:
+        description: 'AWS region of the ECR registry'
+        required: false
+        default: 'eu-west-2'
+        type: string
+    outputs:
+      image-digest:
+        description: 'Pushed image as registry/name@sha256:... (empty unless pushed)'
+        value: ${{ jobs.build-scan-push.outputs.image-digest }}
+
+permissions:
+  contents: read
+
+jobs:
+  build-scan-push:
+    name: "Image: build, scan, push (${{ inputs.image-name }})"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # Lets the job REQUEST an OIDC token. The push role's trust policy is
+      # the real boundary: it only accepts tokens from pushes to main.
+      id-token: write
+    outputs:
+      image-digest: ${{ steps.push.outputs.image-digest }}
+    env:
+      # Inputs go through env, never inlined into scripts, so a crafted
+      # value cannot inject shell commands.
+      IMAGE_NAME: ${{ inputs.image-name }}
+      CONTEXT: ${{ inputs.context }}
+      DOCKERFILE: ${{ inputs.dockerfile }}
+      BUILD_CONTEXTS: ${{ inputs.build-contexts }}
+      TRIVYIGNORE: ${{ inputs.trivyignore }}
+      LOCAL_TAG: ci-local/${{ inputs.image-name }}:${{ github.sha }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Free disk space (large ML images)
+        run: |
+          # Hosted runners ship ~20 GB of toolchains we never use. Removing
+          # them leaves room to build and scan multi-GB images.
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Build image (linux/amd64, what EKS runs)
+        run: |
+          set -euo pipefail
+          case "$IMAGE_NAME" in
+            *[!a-z0-9._/-]*|"") echo "::error::invalid image-name: $IMAGE_NAME"; exit 1 ;;
+          esac
+          # --provenance=false: one image manifest per push. Docker's default
+          # attestation turns each push into 3 ECR entries (index, image,
+          # attestation), so "keep last N" lifecycle rules would expire the
+          # layers behind a pinned digest. Signed provenance is a follow-up.
+          args=(--platform linux/amd64 --provenance=false --progress=plain -t "$LOCAL_TAG")
+          if [ -n "$DOCKERFILE" ]; then args+=(-f "$DOCKERFILE"); fi
+          while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            if ! printf '%s' "$line" | grep -Eq '^[a-z0-9_-]+=[A-Za-z0-9_./-]+$'; then
+              echo "::error::invalid build-contexts line (expected name=path): $line"; exit 1
+            fi
+            args+=(--build-context "$line")
+          done <<< "$BUILD_CONTEXTS"
+          docker build "${args[@]}" "$CONTEXT"
+          docker image inspect "$LOCAL_TAG" --format 'Built {{.Id}} ({{.Architecture}}, {{.Size}} bytes)'
+
+      - name: Check for a reviewed .trivyignore
+        id: ignore
+        run: |
+          if [ -f "$TRIVYIGNORE" ]; then
+            echo "file=$TRIVYIGNORE" >> "$GITHUB_OUTPUT"
+            echo "Using reviewed exceptions from $TRIVYIGNORE:"; grep -v '^\s*$' "$TRIVYIGNORE"
+          else
+            echo "file=" >> "$GITHUB_OUTPUT"
+            echo "No $TRIVYIGNORE: no exceptions"
+          fi
+
+      - name: Trivy image scan (fail on fixable HIGH/CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.LOCAL_TAG }}
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          trivyignores: ${{ steps.ignore.outputs.file }}
+          format: table
+          exit-code: 1
+          timeout: 20m
+
+      - name: SBOM of the built image (Syft, CycloneDX)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ env.LOCAL_TAG }}
+          format: cyclonedx-json
+          output-file: sbom-${{ inputs.image-name }}.cdx.json
+          artifact-name: sbom-image-${{ inputs.image-name }}-${{ github.sha }}.cdx.json
+
+      - name: AWS login (push role, main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ inputs.push-role-arn }}
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: ECR login
+        id: ecr
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+
+      - name: Push the scanned image and record its digest
+        id: push
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          TAG: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # Tags are IMMUTABLE. On a re-run of the same commit the tag exists:
+          # keep the image already pushed (scanned in its own run).
+          if aws ecr describe-images --repository-name "$IMAGE_NAME" --image-ids imageTag="$TAG" >/dev/null 2>&1; then
+            echo "Tag $TAG already in ECR (re-run): not pushing again"
+          else
+            docker tag "$LOCAL_TAG" "$REGISTRY/$IMAGE_NAME:$TAG"
+            docker push "$REGISTRY/$IMAGE_NAME:$TAG"
+          fi
+          DIGEST=$(aws ecr describe-images --repository-name "$IMAGE_NAME" --image-ids imageTag="$TAG" --query 'imageDetails[0].imageDigest' --output text)
+          REF="$REGISTRY/$IMAGE_NAME@$DIGEST"
+          echo "image-digest=$REF" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Image pushed"
+            echo ""
+            echo "\`$REF\`"
+            echo ""
+            echo "Tag: \`$TAG\` (commit). Pin deployments by the digest above, not the tag."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Pushed: $REF"
