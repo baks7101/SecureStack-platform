@@ -92,7 +92,11 @@ jobs:
           case "$IMAGE_NAME" in
             *[!a-z0-9._/-]*|"") echo "::error::invalid image-name: $IMAGE_NAME"; exit 1 ;;
           esac
-          args=(--platform linux/amd64 --progress=plain -t "$LOCAL_TAG")
+          # --provenance=false: one image manifest per push. Docker's default
+          # attestation turns each push into 3 ECR entries (index, image,
+          # attestation), so "keep last N" lifecycle rules would expire the
+          # layers behind a pinned digest. Signed provenance is a follow-up.
+          args=(--platform linux/amd64 --provenance=false --progress=plain -t "$LOCAL_TAG")
           if [ -n "$DOCKERFILE" ]; then args+=(-f "$DOCKERFILE"); fi
           while IFS= read -r line; do
             [ -z "$line" ] && continue
