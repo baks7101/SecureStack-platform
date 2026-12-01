@@ -48,6 +48,11 @@ on:
         required: false
         default: 'Dockerfile'
         type: string
+      terraform-version:
+        description: 'Terraform CLI version for the OPA plan. Match the version the app is applied with, or CI and apply can behave differently.'
+        required: false
+        default: '1.14.8'
+        type: string
       codeql-language:
         description: 'Language for CodeQL SAST (javascript, python, etc.)'
         required: false
@@ -307,7 +312,7 @@ jobs:
       - name: Install Terraform
         uses: hashicorp/setup-terraform@v3
         with:
-          terraform_version: "1.9.5"
+          terraform_version: ${{ inputs.terraform-version }}
 
       - name: Install conftest
         run: |
