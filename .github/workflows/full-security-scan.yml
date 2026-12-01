@@ -481,6 +481,34 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
+      # Private ECR guard image: log in with the caller's role (read-only
+      # pull of the guard repo only). Skipped for any other registry, so
+      # existing callers are unaffected.
+      - name: Read ECR region from the guard image address
+        id: guard-ecr
+        env:
+          LLM_GUARD_IMAGE: ${{ inputs.llm-guard-image }}
+        run: |
+          host="${LLM_GUARD_IMAGE%%/*}"
+          case "$host" in
+            *.dkr.ecr.*.amazonaws.com)
+              region=$(echo "$host" | cut -d. -f4)
+              echo "region=$region" >> "$GITHUB_OUTPUT"
+              echo "Guard image is in ECR ($region): logging in" ;;
+            *) echo "Guard image is not in ECR: no login needed" ;;
+          esac
+
+      - name: AWS login (read-only pull of the guard image)
+        if: steps.guard-ecr.outputs.region != '' && inputs.aws-role-arn != ''
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ inputs.aws-role-arn }}
+          aws-region: ${{ steps.guard-ecr.outputs.region }}
+
+      - name: ECR login
+        if: steps.guard-ecr.outputs.region != '' && inputs.aws-role-arn != ''
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+
       - name: Spin up the app + llm-guard for scanning
         env:
           # Passed via env, never inlined into the script, so a crafted
